@@ -1,245 +1,192 @@
   (() => {
     'use strict';
 
-    /*
-     * ScrollVideo —— 企业级滚动序列视频组件（ES6+）
-     * 参考 Apple MacBook Neo / AirPods 页面的 VideoScrub 方案：
-     *   1. 声明式 keyframe：data-video-progress-kf 描述“滚动到什么位置对应视频哪一秒”
-     *   2. 核心换算：progress(0~1) -> video.currentTime = duration * progress
-     *   3. 断点 / DPR / 格式多版本：basepath + viewport + (_2x) + (webm|mp4|mov)
-     *   4. 接近视口才加载（load keyframe），离开区间不空转
-     *   5. debug 模式：console 或 on-page 面板，直观看到 JS 与页面/视频的配合
-     *
-     * 语法策略：使用 ES6+（class / 箭头函数 / 模板字符串 / 解构 / 展开），
-     * 但刻意避开 ES2020+ 特性（可选链、空值合并、class 字段），
-     * 保证 Chrome/Edge 79+、Firefox 68+、Safari 13+、iOS Safari 13+ 可直接运行。
-     *
-     * Shopify 主题复用：通过 <script src="scroll-video.js"> 加载一次，
-     * 在每个 section 内用 new ScrollVideo('#id', options) 初始化；
-     * 素材可放 Shopify Files，data-video-basepath 填 CDN 目录地址。
-     *
-     * 零依赖、单文件、可多实例。组件不调用 play()；调用方应按平台要求设置
-     * muted + playsinline。“回滚”本质是双向 seek，不是播放器倒放。
-     */
-
+    // 单文件浏览器脚本，保持 Chrome/Edge 79、Firefox 68、Safari 13 的语法兼容性。
     const VERSION = '1.0.0';
-
     const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
-
     const isSafari = () => /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+
+    // 所有实例共享滚动监听和帧。只在同一帧复用测量，保留动态布局、sticky 和 transform 的位置变化。
+    const instances = new Set();
+    const anchorBoxes = new WeakMap();
+    let rafId = null;
+    let updateAll = false;
+
+    function readFrame() {
+      return {
+        y: window.scrollY,
+        vh: window.innerHeight / 100,
+        vw: window.innerWidth / 100,
+      };
+    }
+
+    function anchorPosition(el, side, sign) {
+      if (!anchorBoxes.has(el)) anchorBoxes.set(el, { frame: null, rect: null });
+      const box = anchorBoxes.get(el);
+      return frame => {
+        if (box.frame !== frame) {
+          box.rect = el.getBoundingClientRect();
+          box.frame = frame;
+        }
+        return sign * (box.rect[side] + frame.y);
+      };
+    }
+
+    function schedule() {
+      if (rafId === null) rafId = requestAnimationFrame(flush);
+    }
+
+    function onScroll() {
+      updateAll = true;
+      schedule();
+    }
+
+    function onResize() {
+      // 换屏可能改变 DPR，但不跨宽度断点。
+      for (const instance of instances) {
+        if (instance._retina) instance._refreshSource();
+      }
+      onScroll();
+    }
+
+    function flush() {
+      rafId = null;
+      const frame = readFrame();
+      const updates = [];
+      for (const instance of instances) {
+        if (!updateAll && !instance._dirty) continue;
+        const progress = instance._measure(frame);
+        // 区间外的进度通常一直是 0 或 1，跳过重复的媒体访问。显式同步和逐帧通知仍执行。
+        const changed = instance._dirty || progress !== instance._lastProgress;
+        if (progress !== null && (changed || instance._overlay || instance._progressEpsilon === 0)) {
+          updates.push({ instance, progress });
+        }
+        instance._dirty = false;
+      }
+      updateAll = false;
+
+      // 布局读完再换源、seek 和通知调用方。回调可能销毁后面的实例。
+      for (const { instance, progress } of updates) {
+        if (instance._destroyed) continue;
+        try {
+          instance._render(progress);
+        } catch (error) {
+          // 单个页面回调异常不应中断其他实例的更新。
+          setTimeout(() => { throw error; }, 0);
+        }
+      }
+    }
+
+    function watchMedia(query, listener) {
+      // Safari 13 只提供 addListener / removeListener。
+      if (typeof query.addEventListener === 'function') {
+        query.addEventListener('change', listener);
+        return () => query.removeEventListener('change', listener);
+      }
+      query.addListener(listener);
+      return () => query.removeListener(listener);
+    }
+
+    // 只在初始化时解析加减表达式。每个项只读取自己用到的视口尺寸或锚点。
+    function compilePosition(value, anchors, label) {
+      if (typeof value === 'number' && Number.isFinite(value)) return () => value;
+      if (typeof value !== 'string' || !value.trim()) {
+        throw new Error(`[ScrollVideo] ${label} 必须是非空字符串或有限数字`);
+      }
+
+      const input = value.trim().toLowerCase();
+      const token = /\s*([+-]?)\s*(?:a(\d+)([tb])|([tb])|((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|vh|vw)?)/y;
+      const terms = [];
+      while (token.lastIndex < input.length) {
+        const match = token.exec(input);
+        if (!match || (terms.length && !match[1])) {
+          throw new Error(`[ScrollVideo] ${label} 表达式无效：${value}`);
+        }
+        const [, operator, index, edge, viewport, number, unit] = match;
+        const sign = operator === '-' ? -1 : 1;
+        if (edge) {
+          const el = anchors[Number(index)];
+          if (!el) throw new Error(`[ScrollVideo] ${label} 缺少锚点 a${index}`);
+          terms.push(anchorPosition(el, edge === 't' ? 'top' : 'bottom', sign));
+        } else if (viewport) {
+          terms.push(frame => sign * (viewport === 't' ? frame.y : frame.y + 100 * frame.vh));
+        } else {
+          const n = sign * Number(number);
+          terms.push(unit === 'vh' || unit === 'vw' ? frame => n * frame[unit] : () => n);
+        }
+      }
+      if (terms.length === 1) return terms[0];
+      return frame => {
+        let total = 0;
+        for (const term of terms) total += term(frame);
+        return total;
+      };
+    }
 
     class ScrollVideo {
       constructor(target, options = {}) {
         this._opts = {
           ...ScrollVideo.DEFAULTS,
           ...options,
-          breakpoints: {
-            ...ScrollVideo.DEFAULTS.breakpoints,
-            ...(options.breakpoints || {}),
-          },
+          breakpoints: { ...ScrollVideo.DEFAULTS.breakpoints, ...options.breakpoints },
         };
-
-        // 支持传入“选择器 / 容器元素 / video 元素”三种写法
-        this._el = typeof target === 'string' ? document.querySelector(target) : target;
-        if (!this._el) throw new Error(`[ScrollVideo] 找不到目标元素: ${target}`);
-
-        if (this._el.tagName === 'VIDEO') {
-          this._video = this._el;
-          this._el = this._video.parentElement || this._video;
-        } else {
-          this._video = this._el.querySelector('video');
-        }
+        const el = typeof target === 'string' ? document.querySelector(target) : target;
+        if (!el) throw new Error(`[ScrollVideo] 找不到目标元素: ${target}`);
+        this._video = el.tagName === 'VIDEO' ? el : el.querySelector('video');
         if (!this._video) throw new Error('[ScrollVideo] 容器内没有 <video>');
+        this._el = el === this._video ? el.parentElement || el : el;
 
-        // 运行时状态
         this._id = `sv-${Math.random().toString(36).slice(2, 8)}`;
         this._duration = 0;
         this._ready = false;
         this._failed = false;
         this._destroyed = false;
-        this._sourceStarted = false;
         this._sourceURLs = [];
         this._sourceIndex = 0;
-        this._pendingTime = null;    // 断点切换后需要恢复的时间点
-        this._seekTarget = null;     // seek 进行中时保留最新目标时间
+        this._seekTarget = null;
         this._seekInFlight = false;
-        this._reducedMotion = false;
         this._lastProgress = -1;
+        this._lastEmitted = -1;
         this._inRange = false;
         this._lastDirection = '';
-        this._rafId = null;
-        this._breakpointMQs = [];
+        this._dirty = false;
         this._overlay = null;
-        this._invalidRangeState = { load: false, progress: false };
-
-        // debug 模式：false | 'console' | 'overlay'
-        this._debugMode = this._opts.debug === true ? 'overlay' : (this._opts.debug || false);
-
-        // 用箭头函数固定 this，避免到处 bind
-        this._onScroll = () => {
-          if (this._rafId === null) {
-            this._rafId = requestAnimationFrame(this._tick);
-          }
-        };
-        this._tick = () => {
-          this._rafId = null;
-          if (this._destroyed) return;
-          if (this._reducedMotion) return;
-
-          // load keyframe：只有接近滚动区间才真正加载视频
-          // 同一帧共享测量结果，避免 loadKf 和 progressKf 重复读取同一个 anchor。
-          const measureCache = new Map();
-          if (!this._shouldLoad(measureCache)) return;
-
-          const range = this._getScrollRange(this._progressKf, measureCache);
-          if (!this._isValidRange(range, 'progress')) return;
-
-          const raw = (window.scrollY - range.start) / (range.end - range.start);
-          if (!Number.isFinite(raw)) return;
-          const progress = clamp(raw, 0, 1);
-
-          // 支持 keyframe 的 progress 区间（如 [0.3, 1]）和缓动函数
-          const [p0, p1] = this._progressKf.progress || [0, 1];
-          const startProgress = clamp(p0, 0, 1);
-          const endProgress = clamp(p1, 0, 1);
-          const eased = this._ease(progress);
-          const target = this._duration
-            ? this._duration * (startProgress + (endProgress - startProgress) * eased)
-            : 0;
-          if (!Number.isFinite(target)) return;
-
-          // 所有布局读取完成后再触发 source / DOM / 视频状态写入，减少读写交错。
-          this._ensureSource();
-
-          // 方向判断：目标时间变大 = 向下正放；变小 = 向上回滚（双向 seek）
-          const currentTime = Number.isFinite(this._video.currentTime) ? this._video.currentTime : 0;
-          const seekEpsilon = this._getSeekEpsilon();
-          const direction = target > currentTime + seekEpsilon
-            ? '正放 ↓'
-            : (target < currentTime - seekEpsilon ? '回滚 ↑' : this._lastDirection);
-
-          // 核心：每帧更新最新目标；当前 seek 完成后再继续处理，避免堆积异步 seek。
-          // 即使目标回到当前帧，也必须覆盖掉旧的 pending target。
-          if (this._duration) this._requestSeek(target);
-
-          this._trackRange(progress);
-          this._emitProgress(progress, target, direction);
-          this._updateDebugStatus(progress, target, direction);
-          this._lastDirection = direction;
-        };
-        this._onLoadedMetadata = () => {
-          if (this._destroyed) return;
-          const duration = this._video.duration;
-          this._duration = Number.isFinite(duration) && duration > 0 ? duration : 0;
-          this._ready = this._duration > 0;
-          const reducedMotion = this._prefersReducedMotion();
-          this._reducedMotion = reducedMotion;
-
-          // 断点切换后恢复到原时间点
-          if (this._pendingTime !== null) {
-            const pendingTime = this._pendingTime;
-            this._pendingTime = null;
-            if (!reducedMotion && this._ready && Number.isFinite(pendingTime)) {
-              this._requestSeek(clamp(pendingTime, 0, this._duration));
-            }
-          }
-
-          this._debug('info', `loadedmetadata：视频总时长 ${this._duration.toFixed(3)}s`);
-          this._emit('ready', { duration: this._duration });
-          if (typeof this._opts.onReady === 'function') {
-            this._opts.onReady({ duration: this._duration, video: this._video });
-          }
-
-          // 用户偏好减少动态效果时，停在首帧，不做滚动 scrub
-          if (reducedMotion) {
-            this._requestSeek(0);
-            this._debug('info', '检测到 prefers-reduced-motion，停留在首帧');
-          } else {
-            // 元数据可能在用户停止滚动后才到达，主动同步一次当前滚动位置。
-            this._onScroll();
-          }
-        };
-        this._onSeeked = () => {
-          if (this._destroyed) return;
-          this._seekInFlight = false;
-          this._flushSeek();
-        };
-        this._onVideoError = () => {
-          if (this._destroyed || this._failed) return;
-          let pendingTime = this._seekTarget;
-          if (!Number.isFinite(pendingTime)) pendingTime = this._pendingTime;
-          if (!Number.isFinite(pendingTime)) pendingTime = this._video.currentTime;
-          if (!Number.isFinite(pendingTime)) pendingTime = null;
-          this._seekTarget = null;
-          this._seekInFlight = false;
-          this._ready = false;
-          this._duration = 0;
-          if (this._sourceIndex < this._sourceURLs.length - 1) {
-            this._pendingTime = pendingTime;
-            this._sourceIndex += 1;
-            this._debug('warn', `视频源失败，切换到：${this._sourceURLs[this._sourceIndex]}`);
-            this._setSource(this._sourceURLs[this._sourceIndex]);
-            return;
-          }
-
-          this._failed = true;
-          this._pendingTime = null;
-          this._debug('error', '所有视频源均加载失败');
-          if (this._poster) this._showPosterFallback();
-          this._emit('error', { message: '所有视频源均加载失败' });
-          if (typeof this._opts.onError === 'function') {
-            this._opts.onError({ message: '所有视频源均加载失败' });
-          }
-        };
-        this._onBreakpointChange = () => {
-          const next = this._detectViewport();
-          if (next === this._viewport) return;
-          this._viewport = next;
-          this._debug('info', `断点变化 -> ${next}`);
-          this._reloadSource();
-        };
-
+        this._debugMode = this._opts.debug === true ? 'overlay' : this._opts.debug;
         this._readConfig();
         this._bindEvents();
-        this._bindBreakpoints();
-        this._bindScroll();
 
         if (this._debugMode === 'overlay') this._createOverlay();
-
-        // 初始化时先跑一次，让状态面板立即有内容
-        this._tick();
+        this.recalc();
         this._debug('info', `组件初始化完成（version ${VERSION}）`);
       }
 
-      /* ---------------- 配置读取 ---------------- */
-
       _readConfig() {
-        const v = this._video;
-
-        // 素材目录：组件按 {basepath}/{viewport}{_2x}.{ext} 拼 URL
-        this._basePath = (v.dataset.videoBasepath || this._opts.basePath || '').replace(/\/+$/, '');
-        if (!this._basePath) {
-          throw new Error('[ScrollVideo] 缺少视频素材路径（data-video-basepath 或 options.basePath）');
+        const data = this._video.dataset;
+        this._basePath = (data.videoBasepath || this._opts.basePath || '').replace(/\/+$/, '');
+        if (!this._basePath && !this._video.src) {
+          throw new Error('[ScrollVideo] 请设置 video.src、data-video-basepath 或 options.basePath');
         }
-
-        this._alpha = v.dataset.videoAlpha === 'true';
-        this._retina = v.dataset.videoRetina === 'retina';
-        this._poster = v.dataset.videoPoster || null;
-        this._progressKf = this._parseKf(v.dataset.videoProgressKf, 'data-video-progress-kf');
-        this._loadKf = v.dataset.videoLoadKf
-          ? this._parseKf(v.dataset.videoLoadKf, 'data-video-load-kf')
-          : null;
-
+        this._alpha = data.videoAlpha === 'true';
+        this._retina = Boolean(this._basePath) && data.videoRetina === 'retina';
+        this._poster = data.videoPoster;
+        const progress = data.videoProgressKf === undefined
+          ? '{"start":"a0t","end":"a0b - 100vh"}' : data.videoProgressKf;
+        this._progressKf = this._parseKf(progress, 'data-video-progress-kf');
+        this._loadKf = data.videoLoadKf && this._parseKf(data.videoLoadKf, 'data-video-load-kf');
         this._substitutionMap = {};
-        if (v.dataset.videoBreakpointSubstitutionMap) {
+        if (data.videoBreakpointSubstitutionMap) {
           try {
-            this._substitutionMap = JSON.parse(v.dataset.videoBreakpointSubstitutionMap);
+            this._substitutionMap = JSON.parse(data.videoBreakpointSubstitutionMap) || {};
           } catch {
             this._debug('error', 'data-video-breakpoint-substitution-map 不是合法 JSON');
           }
         }
-
         this._viewport = this._detectViewport();
+        const { seekEpsilon, progressEpsilon } = this._opts;
+        this._seekEpsilon = Number.isFinite(seekEpsilon) && seekEpsilon >= 0
+          ? seekEpsilon : ScrollVideo.DEFAULTS.seekEpsilon;
+        this._progressEpsilon = Number.isFinite(progressEpsilon) && progressEpsilon >= 0
+          ? progressEpsilon : ScrollVideo.DEFAULTS.progressEpsilon;
       }
 
       _parseKf(raw, attrName) {
@@ -252,72 +199,69 @@
         if (!kf || typeof kf !== 'object' || Array.isArray(kf)) {
           throw new Error(`[ScrollVideo] ${attrName} 必须是 JSON 对象`);
         }
-        const isExpression = value =>
-          typeof value === 'number' || (typeof value === 'string' && value.trim() !== '');
-        if (!isExpression(kf.start) || !isExpression(kf.end)) {
-          throw new Error(`[ScrollVideo] ${attrName} 的 start 和 end 必须是非空字符串或数字`);
-        }
         if (kf.anchors !== undefined && !Array.isArray(kf.anchors)) {
           throw new Error(`[ScrollVideo] ${attrName}.anchors 必须是数组`);
         }
-
-        // 把 anchors 选择器解析成真实 DOM 元素；缺省时使用组件容器本身
-        const selectors = kf.anchors && kf.anchors.length ? kf.anchors : [this._el];
-        kf._anchors = selectors.map(sel => {
-          if (typeof sel !== 'string') {
-            if (!sel || typeof sel.getBoundingClientRect !== 'function') {
-              throw new Error(`[ScrollVideo] ${attrName} 包含无效 anchor`);
-            }
-            return sel;
-          }
-          const el = this._el.querySelector(sel) || document.querySelector(sel);
-          if (!el) throw new Error(`[ScrollVideo] anchor 不存在: ${sel}`);
+        const anchors = kf.anchors && kf.anchors.length ? kf.anchors.map(selector => {
+          if (typeof selector !== 'string') throw new Error(`[ScrollVideo] ${attrName} 包含无效 anchor`);
+          const el = this._el.querySelector(selector) || document.querySelector(selector);
+          if (!el) throw new Error(`[ScrollVideo] anchor 不存在: ${selector}`);
           return el;
-        });
-        kf.progress = kf.progress || [0, 1];
-        if (!Array.isArray(kf.progress) || kf.progress.length !== 2 ||
-          !kf.progress.every(value => typeof value === 'number' && Number.isFinite(value))) {
+        }) : [this._el];
+        const { progress = [0, 1] } = kf;
+        if (!Array.isArray(progress) || progress.length !== 2 || !progress.every(Number.isFinite)) {
           throw new Error(`[ScrollVideo] ${attrName}.progress 必须是两个有限数字`);
         }
-        return kf;
+        return {
+          start: compilePosition(kf.start, anchors, `${attrName}.start`),
+          end: compilePosition(kf.end, anchors, `${attrName}.end`),
+          from: clamp(progress[0], 0, 1),
+          to: clamp(progress[1], 0, 1),
+          ease: kf.ease,
+          invalid: false,
+        };
       }
 
-      /* ---------------- 事件绑定 ---------------- */
-
       _bindEvents() {
+        this._onLoadedMetadata = () => this._loadedMetadata();
+        this._onVideoError = () => this._videoError();
+        this._onSeeked = () => {
+          this._seekInFlight = false;
+          this._flushSeek();
+        };
         this._video.addEventListener('loadedmetadata', this._onLoadedMetadata);
         this._video.addEventListener('error', this._onVideoError);
         this._video.addEventListener('seeked', this._onSeeked);
-      }
 
-      _bindScroll() {
-        // scroll 只做“标记”，真正的计算放在下一帧 rAF，避免滚动事件风暴
-        window.addEventListener('scroll', this._onScroll, { passive: true });
-        window.addEventListener('resize', this._onScroll, { passive: true });
-      }
-
-      _bindBreakpoints() {
         const bp = this._opts.breakpoints;
-        const queries = [
-          `(max-width: ${bp.xsmall}px)`,
-          `(min-width: ${bp.xsmall + 1}px) and (max-width: ${bp.small}px)`,
-          `(min-width: ${bp.small + 1}px) and (max-width: ${bp.medium}px)`,
-          `(min-width: ${bp.medium + 1}px) and (max-width: ${bp.large}px)`,
-          `(min-width: ${bp.large + 1}px)`,
-        ];
-        queries.forEach(query => {
-          const mq = window.matchMedia(query);
-          const fn = e => {
-            if (e.matches) this._onBreakpointChange();
-          };
-          // 新浏览器用 addEventListener；Safari 13 及更早用 addListener
-          if (typeof mq.addEventListener === 'function') {
-            mq.addEventListener('change', fn);
-          } else {
-            mq.addListener(fn);
+        this._unwatch = [];
+        if (this._basePath) {
+          for (const width of [bp.xsmall, bp.small, bp.medium, bp.large]) {
+            const query = window.matchMedia(`(max-width: ${width}px)`);
+            this._unwatch.push(watchMedia(query, () => this._refreshSource()));
           }
-          this._breakpointMQs.push({ mq, fn });
-        });
+        }
+        this._reducedMotion = this._opts.reducedMotion === true;
+        if (typeof this._opts.reducedMotion !== 'boolean') {
+          const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+          this._reducedMotion = motion.matches;
+          this._unwatch.push(watchMedia(motion, () => {
+            this._reducedMotion = motion.matches;
+            if (motion.matches) this._requestSeek(0);
+            this._schedule();
+          }));
+        }
+
+        if (!instances.size) {
+          window.addEventListener('scroll', onScroll, { passive: true });
+          window.addEventListener('resize', onResize);
+        }
+        instances.add(this);
+      }
+
+      _schedule() {
+        this._dirty = true;
+        schedule();
       }
 
       /* ---------------- 断点 / DPR / 格式 ---------------- */
@@ -332,21 +276,19 @@
         return 'xlarge';
       }
 
-      _reloadSource() {
-        // 断点切换时保留当前播放位置，新源加载完成后恢复
-        if (!this._sourceStarted || this._failed) return;
-        let pendingTime = this._seekTarget;
-        if (!Number.isFinite(pendingTime)) pendingTime = this._pendingTime;
-        if (!Number.isFinite(pendingTime)) pendingTime = this._video.currentTime;
-        if (!Number.isFinite(pendingTime) && Number.isFinite(this._lastProgress) && Number.isFinite(this._duration)) {
-          pendingTime = this._lastProgress * this._duration;
+      _refreshSource() {
+        this._viewport = this._detectViewport();
+        if (!this._sourceURLs.length) return;
+        const urls = this._buildSourceList();
+        // 多个断点常指向相同素材。保留当前加载状态，包括已成功的回退格式。
+        if (urls[0] === this._sourceURLs[0]) return;
+        const current = this._sourceURLs[this._sourceIndex];
+        this._sourceURLs = urls;
+        if (!this._failed && urls[0] === current) {
+          this._sourceIndex = 0;
+          return;
         }
-        this._pendingTime = Number.isFinite(pendingTime) ? pendingTime : 0;
-        this._seekTarget = null;
-        this._seekInFlight = false;
-        this._sourceStarted = false;
-        this._sourceIndex = 0;
-        this._ensureSource();
+        this._setSource(0);
       }
 
       _pickExtensions() {
@@ -368,120 +310,141 @@
         ), []);
       }
 
-      _ensureSource() {
-        if (this._sourceStarted) return;
-        this._sourceURLs = this._buildSourceList();
-        this._sourceIndex = 0;
-        this._sourceStarted = true;
-        this._setSource(this._sourceURLs[0]);
+      _startSource() {
+        const video = this._video;
+        if (video.preload === 'none') video.preload = 'metadata';
+        if (this._basePath) {
+          this._sourceURLs = this._buildSourceList();
+          this._setSource(0);
+          return;
+        }
+        // 原生 src 可能已由浏览器加载。复用缓冲区，避免再次请求和闪屏。
+        this._sourceURLs = [video.src];
+        if (video.error) this._videoError();
+        else if (video.readyState >= 1) this._loadedMetadata();
       }
 
-      _setSource(url) {
-        this._debug('info', `加载视频源：${url}`);
+      _setSource(index) {
+        const video = this._video;
+        // 换源与格式回退共用一个待定位时间，优先保留尚未执行的最新请求。
+        if (this._seekTarget === null && this._ready && Number.isFinite(video.currentTime)) {
+          this._seekTarget = video.currentTime;
+        }
+        this._sourceIndex = index;
+        this._failed = false;
         this._ready = false;
         this._duration = 0;
         this._seekInFlight = false;
-        this._video.src = url;
-        this._video.load();
+        const url = this._sourceURLs[index];
+        this._debug('info', `加载视频源：${url}`);
+        video.src = url;
+        video.load();
       }
 
-      /* ---------------- 视频事件 ---------------- */
+      _loadedMetadata() {
+        if (this._destroyed || this._failed || !this._sourceURLs.length) return;
+        const duration = this._video.duration;
+        // readyState 已经可用时，原生 loadedmetadata 事件仍可能在队列中。
+        if (this._ready && duration === this._duration) return;
+        this._duration = Number.isFinite(duration) && duration > 0 ? duration : 0;
+        this._ready = this._duration > 0;
+        if (this._reducedMotion) this._requestSeek(0);
+        else this._flushSeek();
 
-      _prefersReducedMotion() {
-        if (this._opts.reducedMotion === true) return true;
-        if (this._opts.reducedMotion === false) return false;
-        return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      }
-
-      _showPosterFallback() {
-        // 全部视频源失败时，退化为 poster 静态图
-        this._debug('warn', `使用 poster 静态兜底：${this._poster}`);
-        this._video.poster = this._poster;
-        this._video.removeAttribute('src');
-        this._video.load();
-      }
-
-      /* ---------------- 滚动 -> rAF -> progress -> currentTime ---------------- */
-
-      _shouldLoad(measureCache) {
-        if (!this._loadKf) return true;
-        const range = this._getScrollRange(this._loadKf, measureCache);
-        if (!this._isValidRange(range, 'load')) return false;
-        return window.scrollY >= range.start && window.scrollY <= range.end;
-      }
-
-      _getScrollRange(kf = this._progressKf, measureCache) {
-        const ctx = this._exprContext(kf, measureCache);
-        return {
-          start: this._evalExpr(kf.start, ctx),
-          end: this._evalExpr(kf.end, ctx),
-        };
-      }
-
-      _isValidRange(range, name) {
-        const valid = Number.isFinite(range.start) &&
-          Number.isFinite(range.end) &&
-          range.end > range.start;
-        if (!valid) {
-          if (!this._invalidRangeState[name]) {
-            this._debug('error', `${name === 'load' ? '加载' : '进度'}滚动区间无效：start=${range.start}, end=${range.end}`);
-            this._invalidRangeState[name] = true;
-          }
-        } else {
-          this._invalidRangeState[name] = false;
+        this._debug('info', `视频时长 ${this._duration.toFixed(3)}s`);
+        this._emit('ready', { duration: this._duration });
+        if (typeof this._opts.onReady === 'function') {
+          this._opts.onReady({ duration: this._duration, video: this._video });
         }
+        // 即使滚动已停止，也要把预加载阶段的 time=0 更新为真实目标时间。
+        if (!this._reducedMotion && !this._destroyed) {
+          this._lastEmitted = -1;
+          this._schedule();
+        }
+      }
+
+      _videoError() {
+        if (this._destroyed || this._failed || !this._sourceURLs.length) return;
+        if (this._sourceIndex + 1 < this._sourceURLs.length) {
+          this._setSource(this._sourceIndex + 1);
+          return;
+        }
+        this._failed = true;
+        this._ready = false;
+        this._duration = 0;
+        this._seekTarget = null;
+        this._seekInFlight = false;
+        if (this._poster) {
+          this._video.poster = this._poster;
+          this._video.removeAttribute('src');
+          this._video.load();
+        }
+        const message = '所有视频源均加载失败';
+        this._debug('error', message);
+        this._emit('error', { message });
+        if (typeof this._opts.onError === 'function') this._opts.onError({ message });
+      }
+
+      /* ---------------- 滚动位置与视频时间 ---------------- */
+
+      _validRange(kf, start, end) {
+        const valid = Number.isFinite(start) && Number.isFinite(end) && end > start;
+        if (!valid && !kf.invalid) {
+          this._debug('error', `${kf === this._loadKf ? '加载' : '进度'}滚动区间无效：start=${start}, end=${end}`);
+        }
+        kf.invalid = !valid;
         return valid;
       }
 
-      /*
-       * 表达式求值：支持 Apple 风格的 keyframe 表达式片段
-       *   a0t / a0b / a1t / a1b  -> 第 N 个 anchor 的顶部 / 底部（文档坐标）
-       *   t / b                  -> 视口顶部 / 底部（文档坐标）
-       *   px / vh / vw           -> 偏移量
-       * 示例："a0t - 150vh"、"a0b - 100vh"
-       */
-      _exprContext(kf, measureCache) {
-        return {
-          anchors: kf._anchors.map(el => {
-            if (!measureCache) return el.getBoundingClientRect();
-            if (!measureCache.has(el)) measureCache.set(el, el.getBoundingClientRect());
-            return measureCache.get(el);
-          }),
-          vh: window.innerHeight / 100,
-          vw: window.innerWidth / 100,
-          innerHeight: window.innerHeight,
-          scrollY: window.scrollY,
-        };
+      _measure(frame) {
+        if (this._failed) return null;
+        // 有原生封面时，减弱动态效果的用户不必先下载视频才能看到静态画面。
+        if (this._reducedMotion && (this._sourceURLs.length || (this._basePath && this._video.poster))) {
+          return null;
+        }
+        const load = this._loadKf;
+        if (load) {
+          const start = load.start(frame);
+          const end = load.end(frame);
+          if (!this._validRange(load, start, end) || frame.y < start || frame.y > end) return null;
+        }
+        if (this._reducedMotion) return 0;
+
+        const kf = this._progressKf;
+        const start = kf.start(frame);
+        const end = kf.end(frame);
+        if (!this._validRange(kf, start, end)) return null;
+        const raw = (frame.y - start) / (end - start);
+        return Number.isFinite(raw) ? clamp(raw, 0, 1) : null;
       }
 
-      _evalExpr(expr, ctx) {
-        const pattern = /([+-]?)\s*(?:(\d+(?:\.\d+)?)(px|vh|vw)|(a\d+)(t|b)|([tb]))/gi;
-        let total = 0;
-        let hasTerm = false;
-        let match;
-        while ((match = pattern.exec(expr)) !== null) {
-          hasTerm = true;
-          const sign = match[1] === '-' ? -1 : 1;
-          let term = 0;
-          if (match[2]) {
-            const n = parseFloat(match[2]);
-            if (match[3] === 'vh') term = n * ctx.vh;
-            else if (match[3] === 'vw') term = n * ctx.vw;
-            else term = n;
-          } else if (match[4]) {
-            const idx = parseInt(match[4].slice(1), 10);
-            const rect = ctx.anchors[idx] || ctx.anchors[0];
-            term = match[5] === 't' ? rect.top + ctx.scrollY : rect.bottom + ctx.scrollY;
-          } else if (match[6]) {
-            term = match[6] === 't' ? ctx.scrollY : ctx.scrollY + ctx.innerHeight;
-          }
-          total += sign * term;
+      _render(progress) {
+        if (!this._sourceURLs.length) this._startSource();
+        if (this._reducedMotion || this._failed || this._destroyed) return;
+
+        const { from, to } = this._progressKf;
+        const target = this._duration * (from + (to - from) * this._ease(progress));
+        const currentTime = this._video.currentTime;
+        if (target > currentTime + this._seekEpsilon) this._lastDirection = '正放 ↓';
+        else if (target < currentTime - this._seekEpsilon) this._lastDirection = '回滚 ↑';
+
+        if (this._ready) this._requestSeek(target, currentTime);
+        else if (progress !== this._lastProgress) this._seekTarget = null;
+        this._lastProgress = progress;
+        const inside = progress > 0 && progress < 1;
+        if (inside !== this._inRange) {
+          this._inRange = inside;
+          this._debug('info', inside ? '进入滚动区间' : '离开滚动区间');
+          this._emit(inside ? 'enter' : 'exit', { progress });
         }
-        if (!hasTerm) {
-          const n = parseFloat(expr);
-          if (!Number.isNaN(n)) return n;
+        if (this._lastEmitted < 0 || Math.abs(progress - this._lastEmitted) >= this._progressEpsilon ||
+            (!inside && this._lastEmitted !== progress)) {
+          this._lastEmitted = progress;
+          const detail = { progress, time: target, direction: this._lastDirection };
+          this._emit('progress', detail);
+          if (typeof this._opts.onProgress === 'function') this._opts.onProgress(detail);
         }
-        return total;
+        this._updateDebugStatus(progress, target, this._lastDirection);
       }
 
       _ease(p) {
@@ -495,27 +458,19 @@
         return p;
       }
 
-      _getSeekEpsilon() {
-        return Number.isFinite(this._opts.seekEpsilon) && this._opts.seekEpsilon >= 0
-          ? this._opts.seekEpsilon
-          : ScrollVideo.DEFAULTS.seekEpsilon;
+      _requestSeek(time, currentTime) {
+        if (!Number.isFinite(time)) return;
+        // 即使目标又回到了当前帧，也要覆盖掉上一次排队的请求。
+        this._seekTarget = time;
+        this._flushSeek(currentTime);
       }
 
-      _requestSeek(time) {
-        if (!Number.isFinite(time) || !this._ready || !this._duration) return;
-        this._seekTarget = clamp(time, 0, this._duration);
-        this._flushSeek();
-      }
-
-      _flushSeek() {
-        if (this._destroyed || this._seekTarget === null || !this._ready || !this._duration) return;
-        if (this._seekInFlight || this._video.seeking) return;
-
-        const target = this._seekTarget;
+      _flushSeek(currentTime) {
+        if (!this._ready || this._seekTarget === null || this._seekInFlight || this._video.seeking) return;
+        const target = clamp(this._seekTarget, 0, this._duration);
         this._seekTarget = null;
-        const currentTime = this._video.currentTime;
-        if (Number.isFinite(currentTime) && Math.abs(target - currentTime) < this._getSeekEpsilon()) return;
-
+        if (currentTime === undefined) currentTime = this._video.currentTime;
+        if (target === currentTime || Math.abs(target - currentTime) < this._seekEpsilon) return;
         try {
           this._seekInFlight = true;
           this._video.currentTime = target;
@@ -523,28 +478,6 @@
           this._seekInFlight = false;
           this._debug('error', `设置 currentTime 失败：${error && error.message ? error.message : error}`);
         }
-      }
-
-      _trackRange(progress) {
-        const inside = progress > 0 && progress < 1;
-        if (inside && !this._inRange) {
-          this._inRange = true;
-          this._debug('info', '进入滚动区间');
-          this._emit('enter', { progress });
-        }
-        if (!inside && this._inRange) {
-          this._inRange = false;
-          this._debug('info', '离开滚动区间');
-          this._emit('exit', { progress });
-        }
-      }
-
-      _emitProgress(progress, time, direction) {
-        if (Math.abs(progress - this._lastProgress) < this._opts.progressEpsilon) return;
-        this._lastProgress = progress;
-        const detail = { progress, time, direction };
-        this._emit('progress', detail);
-        if (typeof this._opts.onProgress === 'function') this._opts.onProgress(detail);
       }
 
       _emit(name, detail) {
@@ -557,9 +490,11 @@
       /* ---------------- debug ---------------- */
 
       setDebug(mode) {
+        if (this._destroyed) return;
         this._debugMode = mode === true ? 'overlay' : mode;
         if (this._debugMode === 'overlay') {
           this._createOverlay();
+          this._schedule();
         } else {
           this._destroyOverlay();
         }
@@ -589,7 +524,7 @@
           `progress=${progress.toFixed(4)}  target=${target.toFixed(3)}s\n` +
           `currentTime=${this._video.currentTime.toFixed(3)}s / ${this._duration.toFixed(3)}s\n` +
           `方向：${direction}`;
-        this._overlay.fill.style.width = `${(progress * 100).toFixed(1)}%`;
+        this._overlay.fill.style.transform = `scaleX(${progress})`;
 
         // 勾选“逐帧 log”后，每次 rAF 都往控制台输出一次，直观感受配合过程
         if (this._overlay.verbose.checked) {
@@ -606,17 +541,26 @@
 
         const root = document.createElement('aside');
         root.className = 'sv-debug';
+        root.setAttribute('aria-label', 'ScrollVideo 调试信息');
         root.innerHTML = `
           <div class="sv-debug__head">
-            <span>ScrollVideo Debug</span>
-            <button type="button" class="sv-debug__close" title="关闭">×</button>
+            <span>ScrollVideo 调试信息</span>
+            <button type="button" class="sv-debug__close" aria-label="关闭调试面板">×</button>
           </div>
           <div class="sv-debug__track"><div class="sv-debug__fill"></div></div>
           <pre class="sv-debug__status">等待视频元数据…</pre>
           <div class="sv-debug__log"></div>
-          <label class="sv-debug__verbose"><input type="checkbox"> 逐帧 log（控制台）</label>`;
+          <label class="sv-debug__verbose"><input type="checkbox"> 在控制台输出每帧数据</label>`;
 
-        root.querySelector('.sv-debug__close').addEventListener('click', () => this.setDebug(false));
+        const opener = document.activeElement;
+        const close = () => {
+          this.setDebug(false);
+          if (opener && opener.isConnected && typeof opener.focus === 'function') opener.focus();
+        };
+        root.querySelector('.sv-debug__close').addEventListener('click', close);
+        root.addEventListener('keydown', event => {
+          if (event.key === 'Escape') close();
+        });
         document.body.appendChild(root);
 
         this._overlay = {
@@ -642,19 +586,20 @@
         ScrollVideo._debugStyleInjected = true;
         const style = document.createElement('style');
         style.textContent = `
-          .sv-debug{position:fixed;left:14px;bottom:14px;z-index:99999;width:min(340px,calc(100vw - 28px));
+          .sv-debug{position:fixed;left:14px;bottom:14px;z-index:99999;box-sizing:border-box;
+            width:340px;max-width:calc(100vw - 28px);max-height:calc(100vh - 28px);overflow:auto;
             background:rgba(8,8,12,.94);border:1px solid #333;border-radius:8px;padding:10px 12px;
             font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#cfd3e0;
             box-shadow:0 8px 30px rgba(0,0,0,.5)}
           .sv-debug__head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;color:#9aa3b5}
-          .sv-debug__close{border:0;background:transparent;color:#9aa3b5;font-size:16px;cursor:pointer}
+          .sv-debug__close{border:0;background:transparent;color:#cfd3e0;font-size:20px;cursor:pointer;width:44px;height:44px}
           .sv-debug__track{height:4px;background:#2a2a36;border-radius:2px;margin-bottom:8px;overflow:hidden}
-          .sv-debug__fill{height:100%;width:0;background:#4f8cff;border-radius:2px}
+          .sv-debug__fill{height:100%;transform-origin:left;background:#4f8cff;border-radius:2px}
           .sv-debug__status{white-space:pre-wrap;word-break:break-all;margin:0 0 8px}
           .sv-debug__log{max-height:140px;overflow:auto;border-top:1px dashed #333;padding-top:6px;color:#8fd3a0}
           .sv-debug__log-line{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
           .sv-debug__log-line--warn{color:#e5c07b}.sv-debug__log-line--error{color:#e06c75}
-          .sv-debug__verbose{display:flex;gap:6px;align-items:center;margin-top:6px;color:#b9bcc9;
+          .sv-debug__verbose{display:flex;gap:6px;align-items:center;min-height:44px;color:#b9bcc9;
             font-family:"PingFang SC","Microsoft YaHei",sans-serif;cursor:pointer}`;
         document.head.appendChild(style);
       }
@@ -662,7 +607,10 @@
       /* ---------------- 公共 API ---------------- */
 
       recalc() {
-        this._tick();
+        if (this._destroyed) return;
+        this._dirty = false;
+        const progress = this._measure(readFrame());
+        if (progress !== null) this._render(progress);
       }
 
       getProgress() {
@@ -670,20 +618,20 @@
       }
 
       destroy() {
+        if (this._destroyed) return;
         this._destroyed = true;
-        if (this._rafId !== null) cancelAnimationFrame(this._rafId);
-        window.removeEventListener('scroll', this._onScroll);
-        this._breakpointMQs.forEach(({ mq, fn }) => {
-          if (typeof mq.removeEventListener === 'function') {
-            mq.removeEventListener('change', fn);
-          } else {
-            mq.removeListener(fn);
-          }
-        });
+        instances.delete(this);
+        if (!instances.size) {
+          window.removeEventListener('scroll', onScroll);
+          window.removeEventListener('resize', onResize);
+          if (rafId !== null) cancelAnimationFrame(rafId);
+          rafId = null;
+          updateAll = false;
+        }
+        this._unwatch.forEach(unwatch => unwatch());
         this._video.removeEventListener('loadedmetadata', this._onLoadedMetadata);
         this._video.removeEventListener('error', this._onVideoError);
         this._video.removeEventListener('seeked', this._onSeeked);
-        window.removeEventListener('resize', this._onScroll);
         this._destroyOverlay();
       }
 

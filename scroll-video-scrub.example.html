@@ -3,54 +3,96 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>ScrollVideo 示例页 · scroll-video-scrub</title>
+<title>ScrollVideo · 滚动控制视频</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: #0b0b10; color: #e8e8f0; font-family: "PingFang SC", "Microsoft YaHei", sans-serif; }
-
-  .tip {
-    position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 10;
-    padding: 8px 14px; border: 1px solid #333; border-radius: 999px;
-    background: rgba(10, 10, 16, .85); font-size: 13px; color: #c9c9d6;
-    white-space: nowrap;
+  * { box-sizing: border-box; margin: 0; }
+  body { background: #fff; color: #17191d; font: 16px/1.5 system-ui, "PingFang SC", sans-serif; }
+  #display-scroll { height: 400vh; }
+  .stage {
+    position: sticky; top: 0; height: 100vh; height: 100dvh;
+    display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
+    max-width: 1280px; margin: auto; padding: 16px 5vw 5vh;
   }
-
-  .sv-demo-section { height: 400vh; }
-
-  .sv-demo-stage {
-    position: sticky; top: 0; height: 100vh;
-    display: flex; align-items: center; justify-content: center;
+  header, .caption { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  h1 { font-size: 22px; letter-spacing: -.04em; }
+  button {
+    min-height: 44px; padding: 0 16px; border: 1px solid #d4d7dc; border-radius: 24px;
+    background: #fff; color: inherit; font: inherit; font-size: 14px; cursor: pointer;
   }
-
-  .sv-demo-stage video {
-    display: block; width: min(86vw, 980px); max-height: 80vh;
-    height: auto; background: #000; border-radius: 10px;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, .6);
+  button:hover { background: #f3f5f7; }
+  video { width: 100%; height: 100%; object-fit: contain; min-width: 0; min-height: 0; }
+  footer { width: 100%; max-width: 560px; margin: auto; }
+  .caption { margin-bottom: 12px; }
+  #percent { font-variant-numeric: tabular-nums; font-weight: 600; }
+  progress { display: block; width: 100%; height: 5px; accent-color: #2057cb; }
+  .still, .failed .scrub { display: none; }
+  @media (prefers-reduced-motion: reduce) {
+    #display-scroll { height: auto; }
+    .scrub { display: none; }
+    .still { display: block; text-align: center; }
   }
+  #display-scroll.failed { height: auto; }
+  .failed .still { display: none; }
 </style>
 </head>
 <body>
-
-  <div class="tip">向下滚动，视频随滚动逐帧播放；回滚即反向 seek</div>
-
-  <section class="sv-demo-section" id="display-scroll" data-scroll-video>
-    <div class="sv-demo-stage">
-      <video id="display-video"
+  <main id="display-scroll" data-scroll-video>
+    <div class="stage">
+      <header>
+        <h1>ScrollVideo</h1>
+        <button type="button" id="debug">查看调试信息</button>
+      </header>
+      <video id="display-video" width="1920" height="1360" muted playsinline preload="auto"
+        aria-label="黄色笔记本电脑开合与屏幕展示"
         data-video-basepath="assets/demo/display"
         data-video-breakpoint-substitution-map='{"xsmall":"xlarge","small":"xlarge","medium":"xlarge","large":"xlarge"}'
-        data-video-progress-kf='{"start":"a0t","end":"a0b - 100vh","anchors":["#display-scroll"]}'
-        data-video-load-kf='{"start":"a0t - 150vh","end":"a0b + 150vh","anchors":["#display-scroll"]}'
-        muted playsinline preload="none" aria-hidden="true"></video>
+        data-video-poster="assets/demo/display/poster.jpg"></video>
+      <footer>
+        <div class="scrub">
+          <div class="caption">
+            <span id="hint">正在加载视频…</span>
+            <span id="percent" aria-hidden="true">0%</span>
+          </div>
+          <progress value="0" max="100" aria-label="滚动进度"></progress>
+        </div>
+        <p class="still">已开启减弱动态效果，当前显示静态画面。</p>
+        <p role="status" id="error"></p>
+      </footer>
     </div>
-  </section>
+  </main>
 
   <script src="scroll-video.js"></script>
   <script>
-    const scrollVideo = new ScrollVideo('#display-scroll', {
-      debug: 'overlay',
-      onReady: ({ duration }) => console.log('[example] ready, duration =', duration),
+    const section = document.getElementById('display-scroll');
+    const video = section.querySelector('video');
+    const bar = section.querySelector('progress');
+    const percent = document.getElementById('percent');
+    const debug = document.getElementById('debug');
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      video.poster = video.dataset.videoPoster;
+    }
+
+    window.scrollVideo = new ScrollVideo(section, {
+      onReady() {
+        video.removeAttribute('poster');
+        document.getElementById('hint').textContent = '向下滚动前进，向上滚动回看';
+      },
+      onProgress({ progress }) {
+        const value = Math.round(progress * 100);
+        if (value === bar.value) return;
+        bar.value = value;
+        percent.textContent = value + '%';
+      },
+      onError() {
+        section.classList.add('failed');
+        document.getElementById('error').textContent = '视频加载失败，请检查素材路径和网络连接。';
+      },
     });
-    window.scrollVideo = scrollVideo;
+
+    debug.addEventListener('click', () => {
+      window.scrollVideo.setDebug('overlay');
+      document.querySelector('.sv-debug__close').focus();
+    });
   </script>
 </body>
 </html>
